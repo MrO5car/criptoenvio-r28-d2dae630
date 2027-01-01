@@ -1,0 +1,24 @@
+name: r28c
+on:
+  push:
+    paths:
+      - 'r28c.py'
+      - '.github/workflows/r28c.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  r28c:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: scan
+        run: python3 r28c.py 2>&1 | tee r28c.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r28c-out
+          path: |
+            out/
+            r28c.log
