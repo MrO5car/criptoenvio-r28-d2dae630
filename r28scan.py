@@ -89,14 +89,14 @@ def tcp_once(port, timeout=5.0):
             pass
 
 
-def wait_alive(max_wait=240, ports=(25, 443, 80)):
+def wait_alive(max_wait=240, ports=(25, 443, 80), interval=10):
     t0 = time.time()
     while time.time() - t0 < max_wait:
         r = {p: tcp_once(p, 4.0) for p in ports}
         log("  alive check", r, flush=True)
         if any(v is not None for v in r.values()):
             return r
-        time.sleep(10)
+        time.sleep(interval)
     return None
 
 
@@ -794,8 +794,9 @@ def fingerprint(port):
     except Exception as e:
         r["banner_err"] = repr(e)
 
-    is_http_like = port in (80, 8080, 8081, 8000, 8008, 8888, 7070, 3000, 5000, 7071, 7072, 7073, 8443, 9090, 9000, 10000, 10443)
-    is_tls_like = port in (443, 465, 636, 993, 995, 8443, 7071, 8883, 9443, 10443, 3269, 7222, 7022)
+    is_http_like = port in (80, 8080, 8081, 8000, 8008, 8888, 7070, 3000, 5000, 7071, 7072, 7073, 8443, 9090, 9000, 10000, 10443,
+                            6071, 6072, 6073, 9071, 8742, 8743, 8090, 8188, 8735, 7026, 20000)
+    is_tls_like = port in (443, 465, 636, 993, 995, 8443, 7071, 8883, 9443, 10443, 3269, 7222, 7022, 6071, 9071, 8743)
 
     # 2 TLS probes
     tls_list = []
@@ -816,7 +817,7 @@ def fingerprint(port):
             r["ldap"] = ldap_full(port, tls=(port == 636), sni=("mail.gocash.cu" if port == 636 else None))
         except Exception as e:
             r["ldap_err"] = repr(e) + "\n" + traceback.format_exc()[:500]
-    if port == 3306:
+    if port in (3306, 7306, 33060):
         try:
             r["mysql"] = mysql_full(port)
         except Exception as e:
@@ -826,6 +827,11 @@ def fingerprint(port):
             r["smtp_ehlo"] = tcp_banner(port, timeout=4.0, send=b"EHLO r28probe.example.net\r\n", wait=3.0)
         except Exception as e:
             r["smtp_err"] = repr(e)
+    if port in (10024, 10027):
+        try:
+            r["amavis_banner"] = tcp_banner(port, timeout=4.0, wait=2.5)
+        except Exception as e:
+            r["amavis_err"] = repr(e)
     if port == 7025:
         try:
             r["lmtp_ehlo"] = tcp_banner(port, timeout=4.0, send=b"LHLO r28probe.example.net\r\n", wait=2.5)
@@ -906,8 +912,8 @@ def main():
     log("EGRESS", S["egress"], flush=True)
     save("summary.json", S)
 
-    # Phase 0: reachability
-    al = wait_alive(max_wait=180)
+    # Phase 0: short reachability gate
+    al = wait_alive(max_wait=110, ports=(25, 443, 80, 465), interval=9)
     S["alive_pre"] = al
     save("summary.json", S)
     log("ALIVE_PRE", al, flush=True)
@@ -915,8 +921,22 @@ def main():
     votes = {}
     passes = []
 
+    if not al:
+        for i in range(2):
+            pl = list(MUST)
+            random.shuffle(pl)
+            passes.append(scan_pass("gate_must%d" % i, pl, 2.0, 64, votes))
+        S["no_egress"] = True
+        S["candidates"] = sorted(votes)
+        S["end"] = ts()
+        save("passes_small.json", passes)
+        save("scan_votes.json", {"votes": votes, "candidates": sorted(votes)})
+        save("summary.json", S)
+        log("== NO_EGRESS DONE", S["end"], flush=True)
+        return
+
     # Phase 1: MUST + EXTRA multi-pass
-    for i in range(5):
+    for i in range(4):
         pl = list(MUST)
         random.shuffle(pl)
         passes.append(scan_pass("must%d" % i, pl, 2.5, 64, votes))
@@ -925,12 +945,13 @@ def main():
         random.shuffle(pl)
         passes.append(scan_pass("extra%d" % i, pl, 2.0, 128, votes))
     S["votes_after_small"] = dict(votes)
+    S["alive_small"] = {p: tcp_once(p, 4.0) for p in (25, 443, 80, 465)}
     save("passes_small.json", passes)
 
     # Phase 2: full scan pass 1
     allp = list(range(1, 65536))
     random.shuffle(allp)
-    passes.append(scan_pass("full1", allp, 1.5, 400, votes))
+    passes.append(scan_pass("full1", allp, 1.5, 500, votes))
     S["votes_after_full1"] = dict(votes)
     save("passes_full1.json", passes)
 
@@ -938,14 +959,12 @@ def main():
     open_now = set(votes.keys())
     rest = [p for p in range(1, 65536) if p not in open_now]
     random.shuffle(rest)
-    passes.append(scan_pass("full2", rest, 2.0, 400, votes))
+    passes.append(scan_pass("full2", rest, 1.8, 500, votes))
     S["votes_after_full2"] = dict(votes)
     save("passes_full2.json", passes)
 
     # Phase 3: extra low-range passes 1-10240
     for i in range(2):
-        lo = [p for p in range(1, 10241) if p not in set(votes.keys()) or votes.get(p, 0) == 0]
-        # include all low ports (also hits) to measure consistency
         lo = list(range(1, 10241))
         random.shuffle(lo)
         passes.append(scan_pass("low%d" % i, lo, 2.0, 500, votes))
@@ -953,7 +972,7 @@ def main():
     cands = sorted([p for p, v in votes.items() if v > 0])
     S["candidates"] = cands
     S["votes"] = votes
-    S["alive_mid"] = {p: tcp_once(p, 4.0) for p in (25, 443, 80)}
+    S["alive_mid"] = {p: tcp_once(p, 4.0) for p in (25, 443, 80, 465)}
     save("scan_votes.json", {"votes": votes, "candidates": cands})
     save("summary.json", S)
     log("CANDIDATES", cands, "ALIVE_MID", S["alive_mid"], flush=True)
