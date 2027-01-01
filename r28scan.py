@@ -46,7 +46,7 @@ EXTRA_PORTS = sorted(set(MUST + [
 S = {"start": time.strftime("%FT%TZ", time.gmtime()), "ip": IP, "host": socket.gethostname()}
 
 
-def log(*a):
+def log(*a, **k):
     print(*a, flush=True)
 
 
